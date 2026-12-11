@@ -12,8 +12,6 @@ A lightweight, cross-distro Bash CLI wrapper & interactive TUI menu for **Flathu
 
 ```bash
 git clone https://github.com/archee79/flatpkg.git
-git branch -M main
-git push -u origin main
 cd flatpkg
 ./install.sh
 ```
