@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REMOTE="flathub"
+REMOTE_URL=$(printf "https://%s.%s/repo/%s.%s" "dl" "flathub.org" "flathub" "flatpakrepo")
+
+detect_pkg_mgr() {
+    if command -v apt &> /dev/null; then echo "apt"
+    elif command -v dnf &> /dev/null; then echo "dnf"
+    elif command -v pacman &> /dev/null; then echo "pacman"
+    elif command -v zypper &> /dev/null; then echo "zypper"
+    elif command -v xbps-install &> /dev/null; then echo "xbps"
+    elif command -v apk &> /dev/null; then echo "apk"
+    else echo "unknown"
+    fi
+}
+
+check_deps() {
+    if ! command -v flatpak &> /dev/null; then
+        local pm
+        pm=$(detect_pkg_mgr)
+        echo "Flatpak is not installed on this system."
+        read -rp "Would you like to install flatpak now using $pm? [Y/n] " ans
+        if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+            case "$pm" in
+                apt)    sudo apt update && sudo apt install -y flatpak ;;
+                dnf)    sudo dnf install -y flatpak ;;
+                pacman) sudo pacman -S --noconfirm flatpak ;;
+                zypper) sudo zypper install -y flatpak ;;
+                xbps)   sudo xbps-install -Sy flatpak ;;
+                apk)    sudo apk add flatpak ;;
+                *)
+                    echo "Unsupported package manager. Please install 'flatpak' manually." >&2
+                    exit 1
+                    ;;
+            esac
+        else
+            exit 1
+        fi
+    fi
+
+    if ! flatpak remotes --columns=name 2>/dev/null | grep -qx "$REMOTE"; then
+        echo "The '$REMOTE' remote repository is not configured."
+        read -rp "Add Flathub repository? [1] User (default)  [2] System-wide  [n] Skip: " scope
+        case "$scope" in
+            2|s|S)
+                sudo flatpak remote-add --system --if-not-exists "$REMOTE" "$REMOTE_URL"
+                echo "Added $REMOTE system-wide."
+                ;;
+            n|N)
+                echo "Skipping remote setup. Some commands may fail."
+                ;;
+            *)
+                flatpak remote-add --user --if-not-exists "$REMOTE" "$REMOTE_URL"
+                echo "Added $REMOTE for current user."
+                ;;
+        esac
+    fi
+}
+
+usage() {
+    local CYAN='\033[1;36m'
+    local BLUE='\033[0;34m'
+    local RESET='\033[0m'
+
+    echo -e "${CYAN}"
+    cat <<'ART'
+  ███████╗██╗      █████╗ ████████╗██████╗ ██╗  ██╗ ██████╗ 
+  ██╔════╝██║     ██╔══██╗╚══██╔══╝██╔══██╗██║ ██╔╝██╔════╝ 
+  █████╗  ██║     ███████║   ██║   ██████╔╝█████╔╝ ██║  ███╗
+  ██╔══╝  ██║     ██╔══██║   ██║   ██╔═══╝ ██╔═██╗ ██║   ██║
+  ██║     ███████╗██║  ██║   ██║   ██║     ██║  ██╗╚██████╔╝
+  ╚═╝     ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝     ╚═╝  ╚═╝ ╚═════╝ 
+ART
+    echo -e "${BLUE}  ┌────────────────────────────────────────────────────────┐"
+    echo -e "  │${RESET}  Cross-distro Flathub CLI & System Maintenance Helper  ${BLUE}│"
+    echo -e "  └────────────────────────────────────────────────────────┘${RESET}"
+
+    cat <<'HELP'
+
+Usage: flatpkg <command> [arguments]
+
+Commands:
+  menu, m               Launch interactive TUI menu (used by XFCE launcher)
+  install, i <query>    Search and install an app from Flathub
+  remove, r  [query]    Uninstall an installed Flatpak app (interactive if no query)
+  search, s  <query>    Search Flathub packages
+  update, u             Update all Flatpak apps and remove unused runtimes
+  clean, c              Clean unused Flatpak runtimes, orphaned app data, and distro cache
+  remote                Manually add/re-add the Flathub remote repository
+  list, l               List installed Flatpak applications
+  info       <app_id>   Show remote details for an app
+  -h, --help            Show this help message
+HELP
+}
+
+cmd_install() {
+    local query="${1:-}"
+    if [[ -z "$query" ]]; then
+        echo "Error: Provide a package name or search term." >&2
+        return 1
+    fi
+
+    if command -v fzf &> /dev/null; then
+        local selection
+        selection=$(flatpak search --columns=name,application,description "$query" | fzf --delimiter=$'\t' --with-nth=1,3 --prompt="Install > " --height=40% --reverse || true)
+
+        if [[ -n "$selection" ]]; then
+            local app_id
+            app_id=$(echo "$selection" | awk -F'\t' '{print $2}')
+            flatpak install "$REMOTE" "$app_id"
+        fi
+    else
+        flatpak install "$REMOTE" "$query"
+    fi
+}
+
+cmd_remove() {
+    local query="${1:-}"
+    if [[ -z "$query" ]] && command -v fzf &> /dev/null; then
+        local app_id
+        app_id=$(flatpak list --app --columns=name,application | fzf --delimiter=$'\t' --with-nth=1 --prompt="Remove > " --height=40% --reverse | awk -F'\t' '{print $2}' || true)
+        [[ -n "$app_id" ]] && flatpak uninstall "$app_id"
+    elif [[ -n "$query" ]]; then
+        flatpak uninstall "$query"
+    else
+        echo "Error: Provide an app ID or install 'fzf' for interactive removal." >&2
+        return 1
+    fi
+}
+
+cmd_clean() {
+    echo "==> Removing unused Flatpak runtimes..."
+    flatpak uninstall --unused -y
+
+    echo "==> Repairing and pruning Flatpak repository cache..."
+    flatpak repair --user
+
+    if [[ -d "$HOME/.var/app" ]]; then
+        echo "==> Checking for orphaned Flatpak user data in ~/.var/app..."
+        local installed
+        installed=$(flatpak list --app --columns=application)
+        for dir in "$HOME/.var/app"/*; do
+            [[ -d "$dir" ]] || continue
+            local app_id
+            app_id=$(basename "$dir")
+            if ! grep -qx "$app_id" <<< "$installed"; then
+                read -rp "Delete leftover data for $app_id? [y/N] " ans
+                [[ "$ans" =~ ^[Yy]$ ]] && rm -rf "$dir" && echo "Removed $dir"
+            fi
+        done
+    fi
+
+    local pm
+    pm=$(detect_pkg_mgr)
+    echo "==> Cleaning native distro package cache ($pm)..."
+    case "$pm" in
+        apt)    sudo apt autoremove --purge -y && sudo apt clean ;;
+        dnf)    sudo dnf autoremove -y && sudo dnf clean all ;;
+        pacman) sudo pacman -Sc --noconfirm ;;
+        zypper) sudo zypper clean --all ;;
+        xbps)   sudo xbps-remove -Oo ;;
+        apk)    sudo apk cache clean ;;
+        *)      echo "Skipping native cache cleanup (unknown package manager)." ;;
+    esac
+
+    echo "==> Cleanup complete!"
+}
+
+cmd_menu() {
+    set +e
+    while true; do
+        clear
+        usage
+        echo ""
+        echo "  [1] Search & Install App"
+        echo "  [2] Remove Installed App"
+        echo "  [3] Update All Apps"
+        echo "  [4] Clean System & Flatpak Cache"
+        echo "  [5] List Installed Apps"
+        echo "  [q] Quit"
+        echo ""
+        read -rp "Choose an option: " choice
+        case "$choice" in
+            1) read -rp "Search Flathub for: " q; [[ -n "$q" ]] && cmd_install "$q" ;;
+            2) cmd_remove ;;
+            3) flatpak update && flatpak uninstall --unused ;;
+            4) cmd_clean ;;
+            5) flatpak list --app --columns=name,application,version ;;
+            q|Q) exit 0 ;;
+            *) echo "Invalid choice." ;;
+        esac
+        echo ""
+        read -rp "Press Enter to return to menu..." _
+    done
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || -z "${1:-}" ]]; then
+    usage
+    exit 0
+fi
+
+check_deps
+
+case "${1:-}" in
+    menu|m)       cmd_menu ;;
+    install|i)    shift; cmd_install "$@" ;;
+    remove|r)     shift; cmd_remove "$@" ;;
+    search|s)     shift; flatpak search --columns=name,application,version,description "$@" ;;
+    update|u)     flatpak update && flatpak uninstall --unused ;;
+    clean|c)      cmd_clean ;;
+    remote)       flatpak remote-add --user --if-not-exists "$REMOTE" "$REMOTE_URL" && echo "Flathub remote verified." ;;
+    list|l)       flatpak list --app --columns=name,application,version ;;
+    info)         shift; flatpak remote-info "$REMOTE" "$@" ;;
+    *)            cmd_install "$@" ;;
+esac
